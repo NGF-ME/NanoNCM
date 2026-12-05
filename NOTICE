@@ -1,0 +1,20 @@
+NanoNCM
+Copyright 2026 The NanoNCM Authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+For learning and research only. This project is not affiliated with,
+authorized or endorsed by NetEase, Inc. (NetEase Cloud Music) or Apple Inc.
+Music content is copyrighted by its respective owners.
+
+service/src/ncm/ncm.c follows the request and crypto logic of
+NeteaseCloudMusicApi Enhanced (https://github.com/neteasecloudmusicapienhanced/api-enhanced),
+Copyright (c) 2013-2022 Binaryify, MIT License.
+
+assets/fonts/DroidSansFallback.ttf: Digitized data copyright Google
+Corporation (c) 2006, Apache License 2.0.
+
+This product links third-party software under its own licenses, listed with
+their full texts in THIRD_PARTY_LICENSES.md. The release package also contains
+NanoNET, which links btstack (Copyright (C) 2009 BlueKitchen GmbH); its license
+permits use and redistribution for non-commercial purposes only.

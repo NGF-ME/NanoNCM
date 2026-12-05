@@ -1,0 +1,4 @@
+# NanoNCM's extra sources (NanoNET/deps.txt lists the rest)
+# name      url                                         commit
+minimp3     https://github.com/lieff/minimp3.git        48e3a085f0e1a99446b34614e1e7f17f09dc2e82
+dr_libs     https://github.com/mackron/dr_libs.git      dfbebc36e7a17a0f9511798c1bd77d96f0e74413

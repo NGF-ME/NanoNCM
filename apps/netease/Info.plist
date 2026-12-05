@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>	<string>org.nano7.netease</string>
+	<key>CFBundleName</key>		<string>NetEase</string>
+	<key>CFBundleExecutable</key>	<string>netease</string>
+	<key>HBAppKind</key>			<integer>1</integer>
+	<key>HBIconGlyph</key>		<string>music</string>
+	<key>HBIconColor</key>		<string>#dc2626</string>
+</dict>
+</plist>
