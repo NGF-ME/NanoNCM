@@ -107,6 +107,37 @@ typedef struct {
     bool trial;             /* only a preview clip is available */
 } song_url_t;
 
+/* Some replies carry no "type" (or an odd one) and a URL ending in ".data":
+   the file's first bytes tell what it is. Left as is (and then refused by the
+   cache as an unsupported format) when neither MP3 nor FLAC. */
+static void sniff_type(uint64_t id, song_url_t *u)
+{
+    http_opts_t opts = { .timeout_ms = 15000 };
+    int err = 0;
+    http_t *h = http_open("GET", u->url, "Range: bytes=0-15\r\n", NULL, 0, &opts, &err);
+    uint8_t b[16];
+    int n = 0;
+    if (h && (h->status == 200 || h->status == 206)) {
+        while (n < (int)sizeof b) {
+            int r = http_read(h, b + n, sizeof b - (uint32_t)n);
+            if (r <= 0) break;
+            n += r;
+        }
+    }
+    const char *t = NULL;
+    if (n >= 4 && !memcmp(b, "fLaC", 4)) t = "flac";
+    else if (n >= 3 && !memcmp(b, "ID3", 3)) t = "mp3";
+    else if (n >= 2 && b[0] == 0xff && (b[1] & 0xe0) == 0xe0 && (b[1] & 0x06) != 0) t = "mp3";   /* MPEG audio, not ADTS */
+    char hex[3 * 8 + 1] = "";
+    for (int i = 0; i < n && i < 8; i++) snprintf(hex + 3 * i, 4, "%02x ", b[i]);
+    nano_log("player: %llu type '%s' from the API, file starts %s(%s, http %d err %d) -> %s", (unsigned long long)id,
+             u->type, hex, h ? h->content_type : "", h ? h->status : 0, err, t ? t : "unsupported");
+    if (h) http_close(h);
+    if (t) strlcpy(u->type, t, sizeof u->type);
+    else if (n >= 4) strlcpy(u->type, "?", sizeof u->type);   /* read, and not MP3 / FLAC */
+    /* else: unknown still (network); "" makes a download retry later */
+}
+
 static bool fetch_url(uint64_t id, const char *level, song_url_t *u)
 {
     char params[160];
@@ -136,6 +167,7 @@ static bool fetch_url(uint64_t id, const char *level, song_url_t *u)
     }
     free(b);
     for (char *p = u->type; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+    if (u->url[0] && strcmp(u->type, "mp3") && strcmp(u->type, "flac")) sniff_type(id, u);
     return u->url[0] != 0;
 }
 
@@ -208,7 +240,7 @@ static bool pf_take(uint64_t id, const char *level, cache_meta_t *meta, bool *ha
 static void pf_download(uint64_t id, const song_url_t *u, const cache_meta_t *meta)
 {
     if (!u->size || u->size > 0xffffffffu) return;
-    cache_wr_t *w = cache_write_begin(id, u->level, u->type, (uint32_t)u->size, 1, false, meta);
+    cache_wr_t *w = cache_write_begin(id, u->level, u->type, (uint32_t)u->size, 1, false, meta, NULL);
     if (!w) return;
     http_opts_t opts = { .timeout_ms = 15000 };
     int err = 0;
@@ -399,6 +431,10 @@ static int dl_run(uint64_t id, const char *level, int *reason, int *code)
     dl_part_t *p = s_part;
     if (p->w && p->id != id) part_drop();
     if (!p->w && cache_keep(id, cache_level_rank(level))) return 1;
+    if (!p->w && cache_busy(id)) {          /* the player / prefetch has the file open: later */
+        dq_progress(id, 0, 0, NCM_DLF_WAITING, 0);
+        return 0;
+    }
     *reason = NCM_DLR_NETWORK;
     if (!p->w) {
         memset(p, 0, sizeof *p);
@@ -415,10 +451,16 @@ static int dl_run(uint64_t id, const char *level, int *reason, int *code)
         /* a lower-quality copy may already be enough if the server caps the level */
         if (cache_keep(id, cache_level_rank(p->u.level))) return 1;
         if (id == s_tee_id) return 0;                     /* the player is saving it */
-        p->w = cache_write_begin(id, p->u.level, p->u.type, (uint32_t)p->u.size, 2, true, &p->meta);
+        if (!p->u.type[0]) return -1;                     /* format unknown: the file could not be read (network) */
+        int why = 0;
+        p->w = cache_write_begin(id, p->u.level, p->u.type, (uint32_t)p->u.size, 2, true, &p->meta, &why);
         if (!p->w) {
-            if (id == s_tee_id) return 0;
-            *reason = NCM_DLR_STORAGE;
+            if (id == s_tee_id || why == CACHE_WR_BUSY) {     /* the player / prefetch has it open: wait */
+                dq_progress(id, 0, 0, NCM_DLF_WAITING, 0);
+                return 0;
+            }
+            nano_log("download: %llu cannot store (%d, type '%s')", (unsigned long long)id, why, p->u.type);
+            *reason = why == CACHE_WR_FORMAT ? NCM_DLR_FORMAT : NCM_DLR_STORAGE;
             return -1;
         }
         p->id = id;
@@ -776,6 +818,8 @@ typedef struct {
 
 /* Close the tee: stored (as a download if the song is queued for one) when
    `meta` is given and the whole file went through, discarded otherwise. */
+#define TEE_HANDOFF_MS 10000u
+
 static void tee_end(src_t *s, const cache_meta_t *meta)
 {
     if (!s->wr) return;
@@ -947,7 +991,7 @@ static int play_one(uint64_t id, uint32_t start_ms)
         src.meta = meta;
         if (!range && h->status == 200 && u->size && u->size < 0xffffffffu && !u->trial)
             src.wr = cache_write_begin(id, u->level[0] ? u->level : level, u->type, (uint32_t)u->size, 0,
-                                       dl_wanted(id), meta->title[0] ? meta : NULL);
+                                       dl_wanted(id), meta->title[0] ? meta : NULL, NULL);
         if (src.wr) {
             s_tee_got = 0;
             s_tee_total = (uint32_t)u->size;
@@ -982,6 +1026,14 @@ static int play_one(uint64_t id, uint32_t start_ms)
         if (s_paused) {
             s_ao->pause(true);
             if (s_st.state != NCM_PLAY_PAUSED) { s_pause_ms = nano_ms(); set_msg(NCM_PLAY_PAUSED, "Paused"); }
+            /* a queued download saved from this stream would wait for as long as
+               playback stays paused: after a while the downloader fetches it itself
+               (what the stream brought so far is dropped) */
+            if (src.wr && nano_ms() - s_pause_ms >= TEE_HANDOFF_MS && dl_wanted(src.id)) {
+                nano_log("player: paused, %llu is downloaded on its own", (unsigned long long)src.id);
+                tee_end(&src, NULL);
+                if (s_dl_started) nano_sem_post(&s_dl_wake);
+            }
             nano_sleep_ms(30);
             continue;
         }

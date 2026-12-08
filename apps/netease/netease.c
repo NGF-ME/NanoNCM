@@ -1184,7 +1184,8 @@ static const char *dl_reason(const ncm_dl_item_t *it, char *buf, size_t n)
     switch (it->reason) {
     case NCM_DLR_UNAVAILABLE: snprintf(buf, n, "失败：无版权或需要会员（%ld）", (long)it->code); break;
     case NCM_DLR_TRIAL: snprintf(buf, n, "失败：只能试听，无法下载完整版"); break;
-    case NCM_DLR_STORAGE: snprintf(buf, n, "失败：写入存储失败（空间不足？）"); break;
+    case NCM_DLR_STORAGE: snprintf(buf, n, "失败：无法写入 iPod 存储"); break;
+    case NCM_DLR_FORMAT: snprintf(buf, n, "失败：音频格式不受支持（不是 MP3 / FLAC）"); break;
     default: snprintf(buf, n, "失败：网络错误"); break;
     }
     return buf;

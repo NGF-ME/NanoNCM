@@ -51,9 +51,12 @@ void cache_close_read(cache_rd_t *r);
 /* Writer: begin evicts to make room for `size` bytes and opens the file; end
    adds it to the index only when exactly `size` bytes arrived. */
 typedef struct cache_wr cache_wr_t;
-/* `tag`: rewrite the file's tags with this metadata (NULL = store as received). */
+/* `tag`: rewrite the file's tags with this metadata (NULL = store as received).
+   On NULL, *why (if given) says why: */
+enum { CACHE_WR_OFF = 1, CACHE_WR_FORMAT, CACHE_WR_BUSY, CACHE_WR_FULL, CACHE_WR_IO };
 cache_wr_t *cache_write_begin(uint64_t id, const char *level, const char *ext, uint32_t size, int slot, bool keep,
-                              const cache_meta_t *tag);
+                              const cache_meta_t *tag, int *why);
+bool cache_busy(uint64_t id);                     /* open for writing, or for reading */
 void cache_write_keep(cache_wr_t *w, bool keep);  /* store as a download (kept) when it completes */
 bool cache_write(cache_wr_t *w, const void *data, uint32_t n);
 uint32_t cache_written(cache_wr_t *w);            /* source bytes taken */

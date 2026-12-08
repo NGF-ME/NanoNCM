@@ -68,7 +68,7 @@ typedef struct {
 
 /* one download-queue item (finished ones leave the queue and show up in dl_list) */
 typedef enum { NCM_DL_QUEUED = 0, NCM_DL_ACTIVE, NCM_DL_PAUSED, NCM_DL_FAILED } ncm_dl_state_t;
-typedef enum { NCM_DLR_NONE = 0, NCM_DLR_UNAVAILABLE, NCM_DLR_TRIAL, NCM_DLR_NETWORK, NCM_DLR_STORAGE } ncm_dl_reason_t;
+typedef enum { NCM_DLR_NONE = 0, NCM_DLR_UNAVAILABLE, NCM_DLR_TRIAL, NCM_DLR_NETWORK, NCM_DLR_STORAGE, NCM_DLR_FORMAT } ncm_dl_reason_t;
 #define NCM_DLF_VIA_PLAYER 0x01   /* being saved from the playback stream */
 #define NCM_DLF_WAITING    0x02   /* yielded the network to the player */
 typedef struct {

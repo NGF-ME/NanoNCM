@@ -577,27 +577,40 @@ static bool write_tag(cache_wr_t *w)
     return ok;
 }
 
-cache_wr_t *cache_write_begin(uint64_t id, const char *level, const char *ext, uint32_t size, int slot, bool keep,
-                              const cache_meta_t *tag)
+bool cache_busy(uint64_t id)
 {
+    if (s_init_state != 2) return false;
+    nano_mutex_lock(&s_mx);
+    bool busy = pinned(id);
+    for (int i = 0; i < NSLOTS && !busy; i++) busy = s_wr[i].open && s_wr[i].id == id;
+    nano_mutex_unlock(&s_mx);
+    return busy;
+}
+
+cache_wr_t *cache_write_begin(uint64_t id, const char *level, const char *ext, uint32_t size, int slot, bool keep,
+                              const cache_meta_t *tag, int *why)
+{
+    int dummy;
+    if (!why) why = &dummy;
+    *why = 0;
     cache_init();
-    if ((!s_limit_mb && !keep) || !size) return NULL;
+    if ((!s_limit_mb && !keep) || !size) { *why = CACHE_WR_OFF; return NULL; }
     cache_wr_t *w = &s_wr[slot];
     if (w->open) cache_write_end(w, NULL);
     bool flac = !strcmp(ext, "flac");
-    if (strcmp(ext, "mp3") && !flac) return NULL;
+    if (strcmp(ext, "mp3") && !flac) { *why = CACHE_WR_FORMAT; return NULL; }
     nano_mutex_lock(&s_mx);
     for (int i = 0; i < NSLOTS; i++)
-        if (s_wr[i].open && s_wr[i].id == id) { nano_mutex_unlock(&s_mx); return NULL; }   /* already being written */
+        if (s_wr[i].open && s_wr[i].id == id) { nano_mutex_unlock(&s_mx); *why = CACHE_WR_BUSY; return NULL; }   /* already being written */
     int old = find(id);
-    if (old >= 0 && pinned(id)) { nano_mutex_unlock(&s_mx); return NULL; }
+    if (old >= 0 && pinned(id)) { nano_mutex_unlock(&s_mx); *why = CACHE_WR_BUSY; return NULL; }   /* being read */
     if (old >= 0) { keep = keep || s_ent[old].kept; drop(old); save_index(); }
     bool room = keep || make_room(size);
     nano_mutex_unlock(&s_mx);
-    if (!room) return NULL;
+    if (!room) { *why = CACHE_WR_FULL; return NULL; }
     char p[64];
     path_audio(p, sizeof p, id, flac);
-    if (!f_open(&w->f, p, true)) { nano_log("cache: cannot create %s", p); return NULL; }
+    if (!f_open(&w->f, p, true)) { nano_log("cache: cannot create %s", p); *why = CACHE_WR_IO; return NULL; }
     w->open = true;
     w->failed = false;
     w->slot = slot;
