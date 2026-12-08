@@ -1171,7 +1171,8 @@ static ncm_dl_item_t s_dq[DQ_SHOW];
 static dq_row_t s_dq_rows[DQ_SHOW];
 static int s_dq_shown, s_dq_total;
 static int s_kept_n;
-static lv_obj_t *s_dl_list, *s_dl_more, *s_dl_pause_all, *s_dl_cancel_all;
+static lv_obj_t *s_dl_list, *s_dl_more, *s_dl_pause_all, *s_dl_cancel_all, *s_dl_sync;
+static int s_dl_unsynced = -1;     /* downloads not in the iPod's music library yet */
 static int s_dl_shown;
 static bool s_long_pressed;
 static lv_obj_t *s_dl_mbox;
@@ -1407,12 +1408,63 @@ static void dl_more_button(void)
 }
 static void on_dl_play_all(lv_event_t *e) { if (tap_ok(e)) play_ids(0); }
 
+/* ---- the iPod's own music library ----
+   Downloads play only in this app. Music Sync (NanoSYNC) adds them to the
+   iPod's "Music": the button asks the service to leave it a request and to
+   have the resident open it on the next return to the Home screen. */
+
+static void dl_sync_update(void)
+{
+    if (!s_dl_sync) return;
+    s_dl_unsynced = s_api->dl_unsynced ? s_api->dl_unsynced() : -1;
+    if (s_dl_unsynced > 0) {
+        char t[64];
+        snprintf(t, sizeof t, LV_SYMBOL_AUDIO "  加入 iPod“音乐”（%d 首）", s_dl_unsynced);
+        set_text(lv_obj_get_child(s_dl_sync, 0), t);
+        lv_obj_remove_flag(s_dl_sync, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_dl_sync, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void on_dl_sync_answer(lv_event_t *e)
+{
+    bool yes = (bool)(intptr_t)lv_event_get_user_data(e);
+    dl_mbox_close();
+    if (!yes) return;
+    if (s_api->musicsync(NCM_MS_REQUEST)) toast("请按 Home 键：Music Sync 会自动打开并开始同步");
+    else toast("无法写入同步请求");
+}
+
+static void on_dl_sync(lv_event_t *e)
+{
+    (void)e;
+    if (s_dl_mbox || !s_api->musicsync) return;
+    s_dl_mbox = lv_msgbox_create(NULL);
+    lv_obj_set_width(s_dl_mbox, 220);
+    if (!s_api->musicsync(NCM_MS_INSTALLED)) {
+        lv_msgbox_add_text(s_dl_mbox, "需要先安装 Music Sync 应用。\n\n"
+                                      "也可以把 iPod 连到 Mac，用 NanoNCM 的 tools/ipod_import.py --netease 导入。");
+        mbox_button("好", on_dl_sync_answer, 0, 0);
+        return;
+    }
+    char t[300];
+    snprintf(t, sizeof t, "把 %d 首下载加入 iPod 的“音乐”？\n\n点“同步”后按 Home 键，Music Sync 会自动打开并开始同步，"
+                          "完成后按提示重启 iPod。\n\nFLAC 格式的歌无法在 iPod 上转换，请在 Mac 上用 ipod_import.py 导入。",
+             s_dl_unsynced);
+    lv_msgbox_add_text(s_dl_mbox, t);
+    mbox_button("同步", on_dl_sync_answer, 1, C_OK);
+    mbox_button("取消", on_dl_sync_answer, 0, 0);
+}
+
 /* ---- whole list ---- */
 
 static void dl_status_text(const ncm_dl_status_t *st)
 {
     char buf[160];
     int k = snprintf(buf, sizeof buf, "已下载 %d 首 · %lu MB", (int)st->kept_songs, (unsigned long)st->kept_mb);
+    if (st->kept_songs && s_dl_unsynced == 0)
+        k += snprintf(buf + k, sizeof buf - (size_t)k, "，都已在 iPod“音乐”里");
     if (s_dq_total)
         snprintf(buf + k, sizeof buf - (size_t)k, "\n队列 %d 首：下载中/等待 %d，暂停 %d，失败 %d", s_dq_total,
                  (int)st->pending, (int)st->paused, (int)st->failed);
@@ -1464,6 +1516,7 @@ static void dl_rebuild(void)
         s_dl_shown = 0;
         dl_load_page(keep_shown);
     }
+    dl_sync_update();
     lv_obj_update_layout(s_dl_list);
     lv_obj_scroll_to_y(s_dl_list, y, LV_ANIM_OFF);
 }
@@ -1523,7 +1576,7 @@ static void on_dl_cancel_all(lv_event_t *e)
 static void dl_leave(void)
 {
     dl_mbox_close();
-    s_dl_list = s_dl_more = s_dl_pause_all = s_dl_cancel_all = NULL;
+    s_dl_list = s_dl_more = s_dl_pause_all = s_dl_cancel_all = s_dl_sync = NULL;
     s_dq_shown = s_dq_total = 0;
 }
 
@@ -1531,7 +1584,7 @@ static void build_downloads(void)
 {
     lv_label_set_text(s_title, "下载管理");
     s_dl_status = NULL; s_dl_more = NULL; s_dl_list = NULL; s_dl_btns = NULL;
-    s_dl_pause_all = s_dl_cancel_all = NULL;
+    s_dl_pause_all = s_dl_cancel_all = s_dl_sync = NULL;
     if (!s_api || !s_api->dl_list || !s_api->dl_queue) { label(s_body, "服务版本过旧，请重启 iPod", C_TEXT); return; }
     s_dl_status = label(s_body, "", C_DIM);
     s_dl_btns = btn_row();
@@ -1539,6 +1592,9 @@ static void build_downloads(void)
     s_dl_cancel_all = row_button(s_dl_btns, LV_SYMBOL_CLOSE " 全部取消", on_dl_cancel_all, 0x374151);
     lv_obj_set_height(s_dl_pause_all, 36);
     lv_obj_set_height(s_dl_cancel_all, 36);
+    s_dl_sync = button(s_body, "", on_dl_sync, NULL, C_OK);
+    lv_obj_set_height(s_dl_sync, 36);
+    lv_obj_add_flag(s_dl_sync, LV_OBJ_FLAG_HIDDEN);
     s_dl_list = list();
     s_dl_shown = 0;
     dl_rebuild();
@@ -1565,6 +1621,36 @@ static void build(screen_t sc)
     }
 }
 
+/* The CJK font is a service asset in parts (no 1.4 MB block needed). If it
+   cannot be loaded now (memory, a busy disk), the UI starts with the built-in
+   font and on_frame tries again. */
+static int s_font_tries;
+static uint32_t s_font_retry_ms;
+static bool load_cjk(void)
+{
+    uint32_t len = 0, part = 0;
+    const void *const *parts = s_api->asset_parts ? s_api->asset_parts("cjk16.bin", &len, &part) : NULL;
+    const lv_font_t *f = parts ? nn_font_from_parts(parts, part, len, &lv_font_montserrat_16) : NULL;
+    if (!f) {
+        nano_log("app: CJK font not available (try %d, os free %lu KB largest %lu KB)", s_font_tries + 1,
+                 (unsigned long)(nano_os_heap_free() >> 10), (unsigned long)(nano_os_heap_largest() >> 10));
+        return false;
+    }
+    s_font = f;
+    return true;
+}
+
+static void font_retry(uint32_t now)
+{
+    if (s_font != &lv_font_montserrat_16 || s_font_tries >= 10 || now - s_font_retry_ms < 3000) return;
+    s_font_retry_ms = now;
+    s_font_tries++;
+    if (!load_cjk()) return;
+    nano_log("app: CJK font loaded on retry %d", s_font_tries);
+    lv_obj_set_style_text_font(lv_screen_active(), s_font, 0);    /* children inherit it */
+    lv_obj_set_style_text_font(lv_layer_top(), s_font, 0);
+}
+
 static void on_frame(void)
 {
     uint32_t now = hb_time_uptime_ms();
@@ -1582,6 +1668,7 @@ static void on_frame(void)
                  (unsigned long)(nano_os_heap_largest() >> 10));
     }
     if (!s_api) return;
+    font_retry(now);
     poll_requests();
     qr_tick();
     if (now - s_last_status_ms >= 400) {
@@ -1611,10 +1698,9 @@ void lv_app_main(void)
     if (s_api) nano_log("app: start, code %p, hb_shared %p, screen obj %p, service %p",
                         (void *)lv_app_main, (void *)hb_shared, (void *)lv_screen_active(), (void *)s_api);
     if (s_api) {
-        uint32_t len = 0;
-        const void *blob = s_api->asset("cjk16.bin", &len);
-        const lv_font_t *f = blob ? nn_font_from_blob(blob, len, &lv_font_montserrat_16) : NULL;
-        if (f) s_font = f;
+        load_cjk();
+        /* a sync request this app left behind (Music Sync never opened) */
+        if (s_api->musicsync) s_api->musicsync(NCM_MS_CANCEL);
     }
 
     lv_obj_t *scr = lv_screen_active();

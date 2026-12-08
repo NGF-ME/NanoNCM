@@ -32,6 +32,7 @@ NanoNCM 是运行在 [NanoApps](https://github.com/nfzerox/NanoApps) 上的网�
   - 听过的歌会自动缓存，缓存上限可以设置。
   - 可以把整首歌下载保存在本地，离线也能播放。下载文件会写入标题、歌手、专辑等标签（MP3 用 ID3v2.4，FLAC 用 Vorbis Comment）。
   - 下载管理页显示进度，可以对单首或全部下载暂停、继续、取消，失败的可以重试。
+  - 下载的歌可以加入 iPod 自带的“音乐”：在 iPod 上一键同步（需要 [NanoSYNC](https://github.com/NGF-ME/NanoSYNC) 的 Music Sync app），或在 Mac 上用 `tools/ipod_import.py` 导入。
 - **中文显示。** 自带 16 像素中文字体（Droid Sans Fallback，覆盖 GB2312 和常用繁体字）。
 
 ## 运行要求
@@ -40,6 +41,16 @@ NanoNCM 是运行在 [NanoApps](https://github.com/nfzerox/NanoApps) 上的网�
 - iPod 的 **设置里要打开蓝牙**。
 - 一台能开蓝牙网络共享（PAN/NAP）的手机。已在 Android（Sony Xperia 1 V）上测试通过。
 - 一个网易云音乐账号，以及装有网易云音乐 App 的手机（用来扫码）。能播放哪些歌曲、能选哪些音质，取决于账号权益。
+
+### 依赖的 App（可选）
+
+| App | 仓库 | 用途 |
+|---|---|---|
+| **Music Sync** | [NGF-ME/NanoSYNC](https://github.com/NGF-ME/NanoSYNC) | 在 iPod 上把 NetEase 下载的歌加入 iPod 自带的“音乐”。NetEase“下载管理”页的 **加入 iPod“音乐”** 按钮会打开它并自动同步。 |
+
+- 只在需要“在 iPod 上把下载加入‘音乐’”时安装。不装也不影响 NetEase 的播放和下载；没装时点这个按钮会提示改用 Mac 工具。
+- 需要支持网易云下载的 NanoSYNC 版本（能在它的队列里看到“网易云下载/”）。安装方法见 NanoSYNC 的说明。
+- Music Sync 同样只支持固件 1.1.2，iPod 语言要设为 English（NanoApps 的要求）。
 
 ## 安装
 
@@ -58,9 +69,16 @@ NanoNCM 是运行在 [NanoApps](https://github.com/nfzerox/NanoApps) 上的网�
 3. **登录：** 点“扫码登录”，用手机上的网易云音乐 App 扫码并确认。
 4. **播放：** 在“我的歌单”或“搜索”里选歌播放。在“正在播放”页可以切换循环模式、下载当前歌曲；在“下载管理”页可以管理下载。
 
-## 把下载的歌加入 iPod 的“音乐”（macOS）
+## 把下载的歌加入 iPod 的“音乐”
 
-在 NetEase 里“下载到本地”的歌只有 NetEase 自己能播放。用 `tools/ipod_import.py` 可以把它们加进 iPod 自带的音乐资料库，在系统的“音乐”里播放；电脑上的音频文件也可以这样导入。
+在 NetEase 里“下载到本地”的歌只有 NetEase 自己能播放。要在系统的“音乐”里播放，需要把它们加进 iPod 自带的音乐资料库。这一步不会自动进行，有两种做法：
+
+- **在 iPod 上：** iPod 上装了 Music Sync（[NanoSYNC](https://github.com/NGF-ME/NanoSYNC)，见“依赖的 App”）时，NetEase 的“下载管理”页会显示 **加入 iPod“音乐”（N 首）**。点它，确认后按 Home 键，Music Sync 会自动打开并开始同步，完成后按提示重启 iPod。FLAC 格式的歌无法在 iPod 上转换，需要用下面的 Mac 工具导入。
+- **在 Mac 上：** 用 `tools/ipod_import.py`，见下文。电脑上的音频文件也可以这样导入。
+
+两种做法都把已导入的歌记在 `/Data/NetEase/ipod_library.txt`，不会重复导入。
+
+### 用 Mac 导入
 
 ```bash
 # 需要：Python 3、Xcode 命令行工具（cc）、ffmpeg（brew install ffmpeg）
@@ -89,7 +107,8 @@ python3 tools/ipod_import.py ~/Music/a.flac b.mp3    # 导入电脑上的文件
 | `/Data/NetEase/cache/` | 歌曲缓存和下载的歌曲（`<歌曲ID>.mp3/.flac`，以及同名 `.txt` 元数据和 `index.txt`） |
 | `/Data/NetEase/cache.cfg` | 缓存上限 |
 | `/Data/NetEase/service.loc` | 正在运行的服务地址（自动生成） |
-| `/Data/NetEase/ipod_library.txt` | 已用 `ipod_import.py` 导入“音乐”的歌（歌曲 ID、资料库 ID、文件位置） |
+| `/Data/NetEase/ipod_library.txt` | 已导入“音乐”的歌（歌曲 ID、资料库 ID、文件位置），由 Music Sync 和 `ipod_import.py` 写入 |
+| `/Data/NetEase/musicsync.request` | “加入 iPod‘音乐’”按钮留给 Music Sync 的一次性同步请求（Music Sync 打开时删除） |
 | `/Data/NanoNet/bt.tlv` | 蓝牙配对记录（NanoNET） |
 
 退出登录：在 app 首页退出即可，也可以直接删除 `cookie.txt`。

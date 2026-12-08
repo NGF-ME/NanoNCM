@@ -144,7 +144,26 @@ typedef struct nanoncm_api {
     void     (*player_set_repeat)(int mode);              /* NCM_REPEAT_* */
     int      (*dl_queue)(ncm_dl_item_t *out, int start, int max);   /* copies items, returns the queue length */
     void     (*dl_ctl)(uint64_t id, int op);              /* NCM_DL_OP_*; id 0 = every item */
+
+    /* v3 */
+    /* A shared asset in parts of *part_size bytes (the last one may be
+       shorter), so no single large block is needed (the 1.4 MB CJK font often
+       did not fit in one). NULL if it cannot be loaded; valid until reboot. */
+    const void *const *(*asset_parts)(const char *name, uint32_t *len, uint32_t *part_size);
+    /* downloads not yet in the iPod's own music library (NCM_LIBRARY_PATH) */
+    int      (*dl_unsynced)(void);
+    /* Music Sync (NanoSYNC) adds downloads to the music library on the iPod.
+       NCM_MS_INSTALLED: 1 if it is installed. NCM_MS_REQUEST: ask it to sync
+       when it next opens, and open it on the next return to the Home screen
+       (/Apps/.autolaunch); 1 on success. NCM_MS_CANCEL: withdraw that. */
+    int      (*musicsync)(int op);
 } nanoncm_api_t;
+
+enum { NCM_MS_INSTALLED = 0, NCM_MS_REQUEST, NCM_MS_CANCEL };
+#define NCM_LIBRARY_PATH   NANONCM_DATA_DIR "/ipod_library.txt"     /* "<id> <pid> <location>" */
+#define NCM_MS_REQ_PATH    NANONCM_DATA_DIR "/musicsync.request"
+#define NCM_MS_APP_PATH    "/Apps/MusicSync.nanoapp/app.hbapp"
+#define NCM_MS_SBID        "hb.musicsync"
 
 /* Blob entry: op 0 = init (idempotent); arg = the running nanonet_api_t*. */
 typedef nanoncm_api_t *(*nanoncm_entry_t)(int op, void *arg);
