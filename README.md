@@ -58,6 +58,26 @@ NanoNCM 是运行在 [NanoApps](https://github.com/nfzerox/NanoApps) 上的网�
 3. **登录：** 点“扫码登录”，用手机上的网易云音乐 App 扫码并确认。
 4. **播放：** 在“我的歌单”或“搜索”里选歌播放。在“正在播放”页可以切换循环模式、下载当前歌曲；在“下载管理”页可以管理下载。
 
+## 把下载的歌加入 iPod 的“音乐”（macOS）
+
+在 NetEase 里“下载到本地”的歌只有 NetEase 自己能播放。用 `tools/ipod_import.py` 可以把它们加进 iPod 自带的音乐资料库，在系统的“音乐”里播放；电脑上的音频文件也可以这样导入。
+
+```bash
+# 需要：Python 3、Xcode 命令行工具（cc）、ffmpeg（brew install ffmpeg）
+python3 tools/ipod_import.py --selftest              # 检查签名算法（100 组官方测试向量）
+python3 tools/ipod_import.py --netease --dry-run     # 只演练，不写入 iPod
+python3 tools/ipod_import.py --netease               # 导入 NetEase 下载的歌
+python3 tools/ipod_import.py ~/Music/a.flac b.mp3    # 导入电脑上的文件
+```
+
+- **使用前：** 先**重启 iPod**，再连接电脑，让它以磁盘模式挂载。导入完成后推出 iPod，**再重启一次**（见“已知问题”里的“磁盘模式后卡死”）。
+- **签名：** 曲库带有用设备 GUID 计算的签名（HashAB）。工具从 USB 序列号读出 GUID，写入前会先校验现有签名，对不上就拒绝写入。
+- **备份：** 每次写入前，曲库数据库会备份到 `~/NanoNCM-backups/ipod/<时间>/`，可以用 `--backup-dir` 改位置。
+- **自动还原：** 修改先在临时副本上完成，自检（曲目数、SQLite 完整性、两处签名）通过后才写回；中途出错会自动用备份还原。
+- **格式：** MP3、AAC 原样复制。FLAC 等 iPod 不支持的格式会转成 Apple Lossless，加 `--aac` 则转成 AAC 256k。
+- **空曲库：** 被清空、没有任何歌曲的曲库也能导入。
+- **跳过重复：** 资料库里已有同名同歌手的歌会跳过。已导入的 NetEase 歌曲记在 `/Data/NetEase/ipod_library.txt`，下次不会重复导入。
+
 ## iPod 上的文件
 
 | 路径 | 内容 |
@@ -69,6 +89,7 @@ NanoNCM 是运行在 [NanoApps](https://github.com/nfzerox/NanoApps) 上的网�
 | `/Data/NetEase/cache/` | 歌曲缓存和下载的歌曲（`<歌曲ID>.mp3/.flac`，以及同名 `.txt` 元数据和 `index.txt`） |
 | `/Data/NetEase/cache.cfg` | 缓存上限 |
 | `/Data/NetEase/service.loc` | 正在运行的服务地址（自动生成） |
+| `/Data/NetEase/ipod_library.txt` | 已用 `ipod_import.py` 导入“音乐”的歌（歌曲 ID、资料库 ID、文件位置） |
 | `/Data/NanoNet/bt.tlv` | 蓝牙配对记录（NanoNET） |
 
 退出登录：在 app 首页退出即可，也可以直接删除 `cookie.txt`。
