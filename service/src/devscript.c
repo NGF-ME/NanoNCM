@@ -268,6 +268,8 @@ static void *run(void *arg)
                 s_api->dl_meta(ids[i], t, sizeof t, a, sizeof a, &d);
                 nano_log("dev: kept %llu %s / %s %lu ms", (unsigned long long)ids[i], t, a, (unsigned long)d);
             }
+        } else if (!strncmp(line, "seek ", 5)) {
+            s_api->player_seek((uint32_t)strtoul(line + 5, NULL, 10));
         } else if (!strncmp(line, "pause ", 6)) {
             s_api->player_pause(atoi(line + 6) != 0);
         } else if (!strncmp(line, "repeat ", 7)) {

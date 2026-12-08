@@ -18,10 +18,12 @@
 #include "player.h"
 #include "cache.h"
 #include "../keyhook.h"
+#include "../powerhook.h"
 
 #define MAX_QUEUE 2000
 
-enum { C_NONE = 0, C_PLAY, C_STOP, C_NEXT, C_PREV, C_SEEK, C_END /* track finished */ };
+enum { C_NONE = 0, C_PLAY, C_STOP, C_NEXT, C_PREV, C_SEEK, C_END /* track finished */,
+       C_HALT /* play_one: stop here and keep the error on screen */ };
 
 static nano_mutex_t s_mx;
 static nano_sem_t s_wake;
@@ -136,6 +138,13 @@ static bool fetch_url(uint64_t id, const char *level, song_url_t *u)
     for (char *p = u->type; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
     return u->url[0] != 0;
 }
+
+/* The URL of the track that plays now. A seek restarts the track with a Range
+   request; reusing this URL (CDN links stay valid for well over 10 minutes)
+   spares a player/url round trip per seek: faster, and dragging the slider
+   back and forth no longer fires a burst of url requests at the API. */
+static struct { uint64_t id; char level[16]; uint32_t ms; song_url_t u; } s_cur_url;
+#define CUR_URL_MAX_AGE_MS (10u * 60u * 1000u)
 
 /* ---- prefetch ----------------------------------------------------------------
    While a track plays, a helper thread looks up the next one's details and URL
@@ -865,11 +874,24 @@ static int play_one(uint64_t id, uint32_t start_ms)
                strlcpy(meta->artist, s_st.artist, sizeof meta->artist); strlcpy(meta->album, s_st.album, sizeof meta->album);
                meta->duration_ms = s_st.duration_ms; nano_mutex_unlock(&s_mx); }
         if (s_cmd != C_NONE) { free(meta); free(u); return s_cmd; }
+        bool url_reused = false;
+        if (!have_url && start_ms && s_cur_url.id == id && !strcmp(s_cur_url.level, level) &&
+            nano_ms() - s_cur_url.ms < CUR_URL_MAX_AGE_MS) {
+            *u = s_cur_url.u;
+            have_url = url_reused = true;
+            nano_log("player: seek reuses the url from %lu s ago", (unsigned long)((nano_ms() - s_cur_url.ms) / 1000u));
+        }
         if (!have_url && !fetch_url(id, level, u)) {
             set_msg(NCM_PLAY_ERROR, "Unavailable (code %d): VIP, copyright or region", u->code);
             free(meta); free(u);
             for (int i = 0; i < 30 && s_cmd == C_NONE; i++) nano_sleep_ms(50);
-            return s_cmd != C_NONE ? s_cmd : C_NEXT;
+            return s_cmd != C_NONE ? s_cmd : start_ms ? C_HALT : C_NEXT;
+        }
+        if (s_cur_url.id != id || strcmp(s_cur_url.level, level) || !start_ms) {
+            s_cur_url.id = id;
+            strlcpy(s_cur_url.level, level, sizeof s_cur_url.level);
+            s_cur_url.ms = nano_ms();
+            s_cur_url.u = *u;
         }
         type = !strcmp(u->type, "flac") ? DEC_FLAC : DEC_MP3;
         nano_mutex_lock(&s_mx);
@@ -878,7 +900,8 @@ static int play_one(uint64_t id, uint32_t start_ms)
         s_st.bitrate = u->br;
         nano_mutex_unlock(&s_mx);
         nano_log("player: %llu %s %s %lu bps %llu bytes%s", (unsigned long long)id, u->type, u->level,
-                 (unsigned long)u->br, (unsigned long long)u->size, have_url ? " (prefetched)" : "");
+                 (unsigned long)u->br, (unsigned long long)u->size,
+                 url_reused ? " (reused)" : have_url ? " (prefetched)" : "");
 
         uint64_t range = 0;
         if (start_ms && type == DEC_MP3 && s_st.duration_ms && u->size)
@@ -894,13 +917,27 @@ static int play_one(uint64_t id, uint32_t start_ms)
         http_opts_t opts = { .timeout_ms = 15000, .range_start = range };
         int err = 0;
         h = http_open("GET", u->url, NULL, NULL, 0, &opts, &err);
+        if (url_reused && (!h || h->status >= 400) && s_cmd == C_NONE) {
+            /* the link may have expired: get a fresh one once */
+            nano_log("player: reused url failed (%d / %d), fetching a new one", h ? h->status : 0, err);
+            if (h) { http_close(h); h = NULL; }
+            s_cur_url.id = 0;
+            if (fetch_url(id, level, u)) {
+                s_cur_url.id = id;
+                s_cur_url.ms = nano_ms();
+                s_cur_url.u = *u;
+                err = 0;
+                h = http_open("GET", u->url, NULL, NULL, 0, &opts, &err);
+            }
+        }
         total = u->size;
         if (!h || h->status >= 400) {
-            set_msg(NCM_PLAY_ERROR, "Stream failed (%d / %d)", h ? h->status : 0, err);
+            set_msg(NCM_PLAY_ERROR, "%s failed (%d / %d)", start_ms ? "Seek" : "Stream", h ? h->status : 0, err);
             if (h) http_close(h);
             s_net_busy = false;
             free(meta); free(u);
-            return s_cmd != C_NONE ? s_cmd : C_NEXT;
+            /* a failed seek stays on this track (play retries it); a failed start moves on */
+            return s_cmd != C_NONE ? s_cmd : start_ms ? C_HALT : C_NEXT;
         }
         src.h = h;
         src.got = range;
@@ -1053,6 +1090,7 @@ static void *player_thread(void *arg)
             int before = s_fail_streak;
             cmd = play_one(id, seek);
             seek = 0;
+            if (cmd == C_HALT) { s_ao->flush(); break; }
             nano_mutex_lock(&s_mx);
             bool was_err = s_st.state == NCM_PLAY_ERROR;
             nano_mutex_unlock(&s_mx);
@@ -1079,12 +1117,19 @@ static void *player_thread(void *arg)
 
 static volatile uint32_t s_started;
 static bool on_key(int key);
+/* powerhook.c: veto hibernation while a song plays or loads (screen locked) */
+static bool power_busy(void)
+{
+    int st = s_st.state;
+    return s_qlen && !s_paused && (st == NCM_PLAY_PLAYING || st == NCM_PLAY_LOADING);
+}
 static void ensure_thread(void)
 {
     if (!nano_atomic_cas(&s_started, 0, 1)) return;
     if (nano_thread_create_prio(player_thread, NULL, 48 * 1024, NANO_PRIO_STREAM) != 0) nano_log("player: thread failed");
     if (nano_thread_create_prio(pf_thread, NULL, 24 * 1024, NANO_PRIO_WORK) != 0) nano_log("player: prefetch thread failed");
     keyhook_install(on_key);
+    powerhook_install(power_busy);
 }
 
 static int api_set_queue(const uint64_t *ids, int count, int start)
