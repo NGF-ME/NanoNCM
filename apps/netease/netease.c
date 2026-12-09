@@ -1160,23 +1160,31 @@ static void update_player_ui(void)
 /* ---- DOWNLOADS ------------------------------------------------------------------
    One list: the download queue first (status icon, progress bar, tap for
    pause / resume / cancel), then the downloaded songs (green check; tap plays,
-   long press deletes). Rows update in place every 400 ms; the list is rebuilt
-   when the set of songs changes. */
+   long press deletes). Every 400 ms the list is brought up to date in place:
+   each song keeps its row (rows are matched by song id), so a finished
+   download moves one row instead of rebuilding the list. LVGL objects are
+   slow to make on the nano (a few ms each), so only the head of the queue and
+   a page of downloads get rows. */
 
-#define DL_PAGE 40
-#define DQ_SHOW 50                 /* queue rows listed */
+#define DQ_SHOW 10                 /* queue rows listed */
+#define DL_PAGE 15                 /* downloaded songs added per "加载更多" */
+#define DL_ROWS_MAX 150            /* downloaded songs listed at most */
 
 typedef struct { lv_obj_t *icon, *title, *sub, *bar; } dq_row_t;
-static ncm_dl_item_t s_dq[DQ_SHOW];
-static dq_row_t s_dq_rows[DQ_SHOW];
+typedef struct { uint64_t id; lv_obj_t *btn; dq_row_t r; } dl_rowref_t;
+static ncm_dl_item_t s_dq[DQ_SHOW];            /* queue head, in list order */
+static ncm_dl_item_t s_dq_seen[DQ_SHOW];       /* what each queue row shows */
+static dl_rowref_t s_dqr[DQ_SHOW], s_dlr[DL_ROWS_MAX];
+static int s_dqn, s_dln;                         /* rows made */
 static int s_dq_shown, s_dq_total;
-static int s_kept_n;
+static int s_kept_n = -1;                      /* songs in s_ids (-1: read again) */
+static int s_dl_want;                          /* downloaded songs to list */
 static lv_obj_t *s_dl_list, *s_dl_more, *s_dl_pause_all, *s_dl_cancel_all, *s_dl_sync;
+static lv_obj_t *s_q_hdr, *s_q_rest, *s_k_hdr, *s_k_empty, *s_k_play;
 static int s_dl_unsynced = -1;     /* downloads not in the iPod's music library yet */
-static int s_dl_shown;
 static bool s_long_pressed;
 static lv_obj_t *s_dl_mbox;
-static int s_dl_del_idx = -1;
+static uint64_t s_dl_del_id;
 static uint64_t s_dl_act_id;
 
 static const char *dl_reason(const ncm_dl_item_t *it, char *buf, size_t n)
@@ -1244,55 +1252,51 @@ static void dq_row_update(dq_row_t *r, const ncm_dl_item_t *it)
     } else lv_obj_add_flag(r->bar, LV_OBJ_FLAG_HIDDEN);
 }
 
-/* a list row: [icon] title / sub-line / (bar) */
-static lv_obj_t *dl_row(const char *icon, uint32_t icolor, const char *title, const char *sub, dq_row_t *out)
+/* a list row: [icon] title / sub-line / (bar). Fixed height, children placed
+   by hand: nested flex rows with content-sized, wrapping labels made LVGL lay
+   a long list out over and over (35 queued + 27 downloaded songs took 8 s). */
+static lv_obj_t *dl_row(const char *icon, uint32_t icolor, dq_row_t *out, bool bar)
 {
     lv_obj_t *b = lv_list_add_button(s_dl_list, NULL, NULL);
-    lv_obj_set_flex_flow(b, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(b, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_layout(b, LV_LAYOUT_NONE);
+    lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    int32_t lh = lv_font_get_line_height(lv_obj_get_style_text_font(b, LV_PART_MAIN));
     lv_obj_set_style_pad_ver(b, 6, 0);
-    lv_obj_set_style_pad_column(b, 8, 0);
+    lv_obj_set_style_pad_left(b, 32, 0);
+    lv_obj_set_height(b, 6 + lh + 2 + lh + (bar ? 8 : 0) + 6 + lv_obj_get_style_border_width(b, LV_PART_MAIN));
     lv_obj_set_style_bg_color(b, lv_color_hex(C_CARD), 0);
     lv_obj_set_style_text_color(b, lv_color_hex(C_TEXT), 0);
-    lv_obj_t *ic = lv_label_create(b);
-    lv_label_set_text(ic, icon);
-    lv_obj_set_width(ic, 18);
-    lv_obj_set_style_text_font(ic, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(ic, lv_color_hex(icolor), 0);
-    lv_obj_t *col = lv_obj_create(b);
-    lv_obj_set_height(col, LV_SIZE_CONTENT);
-    lv_obj_set_flex_grow(col, 1);
-    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_bg_opa(col, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(col, 0, 0);
-    lv_obj_set_style_pad_all(col, 0, 0);
-    lv_obj_set_style_pad_row(col, 2, 0);
-    lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(col, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(col, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_t *t = lv_label_create(col);
-    lv_label_set_text(t, title);
-    lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(t, LV_PCT(100));
-    lv_obj_t *s = lv_label_create(col);
-    lv_label_set_text(s, sub);
-    lv_label_set_long_mode(s, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s, LV_PCT(100));
-    lv_obj_set_style_text_color(s, lv_color_hex(C_DIM), 0);
-    if (out) {
-        lv_obj_t *bar = lv_bar_create(col);
-        lv_obj_set_size(bar, LV_PCT(100), 4);
-        lv_bar_set_range(bar, 0, 100);
-        lv_obj_set_style_bg_color(bar, lv_color_hex(0x334155), 0);
-        lv_obj_set_style_bg_color(bar, lv_color_hex(C_BLUE), LV_PART_INDICATOR);
-        lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
-        *out = (dq_row_t){ ic, t, s, bar };
+    out->icon = lv_label_create(b);
+    lv_label_set_text(out->icon, icon);
+    lv_obj_set_style_text_font(out->icon, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(out->icon, lv_color_hex(icolor), 0);
+    lv_obj_align(out->icon, LV_ALIGN_LEFT_MID, -24, 0);
+    out->title = lv_label_create(b);
+    lv_label_set_long_mode(out->title, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(out->title, LV_PCT(100), lh);
+    lv_label_set_text(out->title, "");
+    out->sub = lv_label_create(b);
+    lv_label_set_long_mode(out->sub, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(out->sub, LV_PCT(100), lh);
+    lv_obj_set_pos(out->sub, 0, lh + 2);
+    lv_obj_set_style_text_color(out->sub, lv_color_hex(C_DIM), 0);
+    lv_label_set_text(out->sub, "");
+    out->bar = NULL;
+    if (bar) {
+        out->bar = lv_bar_create(b);
+        lv_obj_set_size(out->bar, LV_PCT(100), 4);
+        lv_obj_set_pos(out->bar, 0, 2 * lh + 6);
+        lv_obj_remove_flag(out->bar, LV_OBJ_FLAG_CLICKABLE);
+        lv_bar_set_range(out->bar, 0, 100);
+        lv_obj_set_style_bg_color(out->bar, lv_color_hex(0x334155), 0);
+        lv_obj_set_style_bg_color(out->bar, lv_color_hex(C_BLUE), LV_PART_INDICATOR);
+        lv_obj_add_flag(out->bar, LV_OBJ_FLAG_HIDDEN);
     }
     lv_obj_add_event_cb(b, on_row_pressed, LV_EVENT_PRESSED, NULL);
     return b;
 }
 
-static void dl_header(const char *text)
+static lv_obj_t *dl_header(const char *text)
 {
     lv_obj_t *h = lv_list_add_text(s_dl_list, text);
     lv_label_set_long_mode(h, LV_LABEL_LONG_WRAP);
@@ -1300,6 +1304,7 @@ static void dl_header(const char *text)
     lv_obj_set_style_bg_opa(h, LV_OPA_COVER, 0);
     lv_obj_set_style_text_color(h, lv_color_hex(C_DIM), 0);
     lv_obj_set_style_pad_ver(h, 4, 0);
+    return h;
 }
 
 /* ---- queue item actions ---- */
@@ -1307,7 +1312,7 @@ static void dl_header(const char *text)
 static void dl_mbox_close(void)
 {
     if (s_dl_mbox) { lv_msgbox_close(s_dl_mbox); s_dl_mbox = NULL; }
-    s_dl_del_idx = -1;
+    s_dl_del_id = 0;
     s_dl_act_id = 0;
 }
 
@@ -1326,10 +1331,18 @@ static lv_obj_t *mbox_button(const char *text, lv_event_cb_t cb, intptr_t ud, ui
     return b;
 }
 
+/* index of the row whose button got the event, -1 if none */
+static int row_of(const dl_rowref_t *rows, int n, lv_event_t *e)
+{
+    lv_obj_t *b = lv_event_get_current_target(e);
+    for (int i = 0; i < n; i++) if (rows[i].btn == b) return i;
+    return -1;
+}
+
 static void on_dq_row(lv_event_t *e)
 {
     if (!tap_ok(e) || s_dl_mbox) return;
-    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    int i = row_of(s_dqr, s_dqn, e);
     if (i < 0 || i >= s_dq_shown) return;
     const ncm_dl_item_t *it = &s_dq[i];
     s_dl_act_id = it->id;
@@ -1350,18 +1363,16 @@ static void on_dq_row(lv_event_t *e)
 static void on_dl_song(lv_event_t *e)
 {
     if (s_long_pressed) { s_long_pressed = false; return; }
-    if (tap_ok(e)) play_ids((int)(intptr_t)lv_event_get_user_data(e));
+    int i = row_of(s_dlr, s_dln, e);
+    if (tap_ok(e) && i >= 0 && i < s_nids) play_ids(i);
 }
 
-static void dl_rebuild(void);
 static void on_dl_del(lv_event_t *e)
 {
     bool del = (bool)(intptr_t)lv_event_get_user_data(e);
-    if (del && s_dl_del_idx >= 0 && s_dl_del_idx < s_nids) {
-        s_api->dl_remove(s_ids[s_dl_del_idx]);
-        dl_mbox_close();
-        dl_rebuild();
-        return;
+    if (del && s_dl_del_id) {
+        s_api->dl_remove(s_dl_del_id);
+        s_kept_n = -1;              /* the list is read again on the next tick */
     }
     dl_mbox_close();
 }
@@ -1369,8 +1380,9 @@ static void on_dl_del(lv_event_t *e)
 static void on_dl_long(lv_event_t *e)
 {
     s_long_pressed = true;
-    if (s_dl_mbox) return;
-    s_dl_del_idx = (int)(intptr_t)lv_event_get_user_data(e);
+    int i = row_of(s_dlr, s_dln, e);
+    if (s_dl_mbox || i < 0) return;
+    s_dl_del_id = s_dlr[i].id;
     s_dl_mbox = lv_msgbox_create(NULL);
     lv_obj_set_width(s_dl_mbox, 220);
     lv_msgbox_add_text(s_dl_mbox, "删除这首已下载的歌曲？");
@@ -1378,34 +1390,26 @@ static void on_dl_long(lv_event_t *e)
     mbox_button("取消", on_dl_del, 0, 0);
 }
 
-static void dl_more_button(void);
-static void dl_load_page(int upto)
+static void kept_fill(dq_row_t *r, uint64_t id)
 {
-    if (s_dl_more) { lv_obj_delete(s_dl_more); s_dl_more = NULL; }
-    int end = upto > s_dl_shown + DL_PAGE ? upto : s_dl_shown + DL_PAGE;
-    if (end > s_nids) end = s_nids;
-    for (int i = s_dl_shown; i < end; i++) {
-        char title[128], artist[128];
-        uint32_t dur = 0;
-        if (!s_api->dl_meta(s_ids[i], title, sizeof title, artist, sizeof artist, &dur))
-            snprintf(title, sizeof title, "%llu", (unsigned long long)s_ids[i]);
-        char sub[160];
-        snprintf(sub, sizeof sub, "%s · %lu:%02lu", artist, (unsigned long)(dur / 60000u), (unsigned long)(dur / 1000u % 60u));
-        lv_obj_t *b = dl_row(LV_SYMBOL_OK, C_OK, title, sub, NULL);
-        lv_obj_add_event_cb(b, on_dl_song, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-        lv_obj_add_event_cb(b, on_dl_long, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)i);
+    char title[128], artist[128], sub[160];
+    uint32_t dur = 0;
+    if (!s_api->dl_meta(id, title, sizeof title, artist, sizeof artist, &dur)) {
+        snprintf(title, sizeof title, "%llu", (unsigned long long)id);
+        artist[0] = 0;
     }
-    s_dl_shown = end;
-    if (s_dl_shown < s_nids) dl_more_button();
+    snprintf(sub, sizeof sub, "%s · %lu:%02lu", artist, (unsigned long)(dur / 60000u), (unsigned long)(dur / 1000u % 60u));
+    set_text(r->title, title);
+    set_text(r->sub, sub);
 }
-static void on_dl_more(lv_event_t *e) { if (tap_ok(e)) dl_load_page(0); }
-static void dl_more_button(void)
+
+static void dl_refresh(void);
+static void on_dl_more(lv_event_t *e)
 {
-    s_dl_more = lv_list_add_button(s_dl_list, LV_SYMBOL_DOWN, "加载更多");
-    lv_obj_set_style_bg_color(s_dl_more, lv_color_hex(C_CARD), 0);
-    lv_obj_set_style_text_color(s_dl_more, lv_color_hex(C_DIM), 0);
-    lv_obj_add_event_cb(s_dl_more, on_row_pressed, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(s_dl_more, on_dl_more, LV_EVENT_CLICKED, NULL);
+    if (!tap_ok(e)) return;
+    s_dl_want += DL_PAGE;
+    if (s_dl_want > DL_ROWS_MAX) s_dl_want = DL_ROWS_MAX;
+    dl_refresh();
 }
 static void on_dl_play_all(lv_event_t *e) { if (tap_ok(e)) play_ids(0); }
 
@@ -1479,73 +1483,96 @@ static void dl_status_text(const ncm_dl_status_t *st)
                  st->pending ? LV_SYMBOL_PAUSE " 全部暂停" : LV_SYMBOL_PLAY " 全部继续");
 }
 
-static void dl_rebuild(void)
+static bool id_in(const uint64_t *ids, int from, int m, uint64_t id)
+{
+    for (int k = from; k < m; k++) if (ids[k] == id) return true;
+    return false;
+}
+
+/* rows[0..*n) sit in the list from child index `base`, in order. Make them
+   show ids[0..m) (m <= the arrays' size): a song keeps its row; a new song
+   takes a row whose song left, else gets a new row; rows left over go. seen,
+   for queue rows, is what each row shows (cleared for a row given a new song). */
+static void reconcile(dl_rowref_t *rows, ncm_dl_item_t *seen, int *n, const uint64_t *ids, int m, int base)
+{
+    for (int i = 0; i < m; i++) {
+        int j = i;
+        while (j < *n && rows[j].id != ids[i]) j++;
+        if (j == *n) {
+            for (j = *n - 1; j >= i && id_in(ids, i + 1, m, rows[j].id); j--) {}
+            if (j < i) {            /* every row is still needed: a new one (*n < m here) */
+                j = (*n)++;
+                if (seen) {
+                    rows[j].btn = dl_row(LV_SYMBOL_BULLET, C_DIM, &rows[j].r, true);
+                    lv_obj_add_event_cb(rows[j].btn, on_dq_row, LV_EVENT_CLICKED, NULL);
+                } else {
+                    rows[j].btn = dl_row(LV_SYMBOL_OK, C_OK, &rows[j].r, false);
+                    lv_obj_add_event_cb(rows[j].btn, on_dl_song, LV_EVENT_CLICKED, NULL);
+                    lv_obj_add_event_cb(rows[j].btn, on_dl_long, LV_EVENT_LONG_PRESSED, NULL);
+                }
+            }
+            rows[j].id = ids[i];
+            if (seen) memset(&seen[j], 0, sizeof seen[j]);
+            else kept_fill(&rows[j].r, ids[i]);
+        }
+        if (j != i) {
+            dl_rowref_t t = rows[i]; rows[i] = rows[j]; rows[j] = t;
+            if (seen) { ncm_dl_item_t u = seen[i]; seen[i] = seen[j]; seen[j] = u; }
+        }
+        if (lv_obj_get_index(rows[i].btn) != base + i) lv_obj_move_to_index(rows[i].btn, base + i);
+    }
+    while (*n > m) lv_obj_delete(rows[--*n].btn);
+}
+
+static void show_if(lv_obj_t *o, bool on)
+{
+    if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN) != on) return;
+    if (on) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* every 400 ms on this screen (and right after a change): bring the list up to date */
+static void dl_refresh(void)
 {
     if (!s_dl_list) return;
-    int32_t y = lv_obj_get_scroll_y(s_dl_list);
-    lv_obj_clean(s_dl_list);
-    s_dl_more = NULL;
-    int keep_shown = s_dl_shown;
-    s_dq_total = s_api->dl_queue ? s_api->dl_queue(s_dq, 0, DQ_SHOW) : 0;
-    s_dq_shown = s_dq_total < DQ_SHOW ? s_dq_total : DQ_SHOW;
-    s_nids = s_kept_n = s_api->dl_list(s_ids, MAX_IDS);
-    char h[64];
-    if (s_dq_total) {
-        snprintf(h, sizeof h, "下载队列 · %d 首", s_dq_total);
-        dl_header(h);
-        for (int i = 0; i < s_dq_shown; i++) {
-            lv_obj_t *b = dl_row(LV_SYMBOL_BULLET, C_DIM, "", "", &s_dq_rows[i]);
-            dq_row_update(&s_dq_rows[i], &s_dq[i]);
-            lv_obj_add_event_cb(b, on_dq_row, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-        }
-        if (s_dq_total > s_dq_shown) {
-            snprintf(h, sizeof h, "……还有 %d 首在队列中", s_dq_total - s_dq_shown);
-            dl_header(h);
-        }
-    }
-    snprintf(h, sizeof h, "已下载 · %d 首", s_kept_n);
-    dl_header(h);
-    if (!s_kept_n) {
-        s_dl_shown = 0;
-        dl_header("还没有下载完成的歌曲。在歌单页点“下载全部”，或在正在播放页点下载按钮。");
-    } else {
-        lv_obj_t *pa = lv_list_add_button(s_dl_list, LV_SYMBOL_PLAY, "播放全部已下载");
-        lv_obj_set_style_bg_color(pa, lv_color_hex(C_CARD), 0);
-        lv_obj_set_style_text_color(pa, lv_color_hex(C_TEXT), 0);
-        lv_obj_add_event_cb(pa, on_row_pressed, LV_EVENT_PRESSED, NULL);
-        lv_obj_add_event_cb(pa, on_dl_play_all, LV_EVENT_CLICKED, NULL);
-        s_dl_shown = 0;
-        dl_load_page(keep_shown);
-    }
-    dl_sync_update();
-    lv_obj_update_layout(s_dl_list);
-    lv_obj_scroll_to_y(s_dl_list, y, LV_ANIM_OFF);
-}
-
-/* every 400 ms on this screen: update rows in place, rebuild if the songs changed */
-static void dl_tick(void)
-{
-    if (!s_dl_status || !s_api->dl_status) return;
     ncm_dl_status_t st;
     s_api->dl_status(&st);
-    static ncm_dl_item_t now[DQ_SHOW];
-    int total = s_api->dl_queue ? s_api->dl_queue(now, 0, DQ_SHOW) : 0;
-    int shown = total < DQ_SHOW ? total : DQ_SHOW;
-    bool same = total == s_dq_total && st.kept_songs == s_kept_n;
-    for (int i = 0; same && i < shown; i++) same = now[i].id == s_dq[i].id;
-    if (!same) {
-        if (!s_dl_mbox) dl_rebuild();     /* not under an open dialog: its row index would move */
-    } else {
-        for (int i = 0; i < shown; i++) {
-            if (memcmp(&now[i], &s_dq[i], sizeof now[i])) {
-                s_dq[i] = now[i];
-                dq_row_update(&s_dq_rows[i], &s_dq[i]);
-            }
+    char h[96];
+
+    /* the queue */
+    s_dq_total = s_api->dl_queue(s_dq, 0, DQ_SHOW);
+    s_dq_shown = s_dq_total < DQ_SHOW ? s_dq_total : DQ_SHOW;
+    uint64_t qids[DQ_SHOW];
+    for (int i = 0; i < s_dq_shown; i++) qids[i] = s_dq[i].id;
+    reconcile(s_dqr, s_dq_seen, &s_dqn, qids, s_dq_shown, lv_obj_get_index(s_q_hdr) + 1);
+    for (int i = 0; i < s_dqn; i++)
+        if (memcmp(&s_dq_seen[i], &s_dq[i], sizeof s_dq[i])) {
+            s_dq_seen[i] = s_dq[i];
+            dq_row_update(&s_dqr[i].r, &s_dq[i]);
         }
+    show_if(s_q_hdr, s_dq_total > 0);
+    if (s_dq_total) { snprintf(h, sizeof h, "下载队列 · %d 首", s_dq_total); set_text(s_q_hdr, h); }
+    show_if(s_q_rest, s_dq_total > s_dq_shown);
+    if (s_dq_total > s_dq_shown) {
+        snprintf(h, sizeof h, "……还有 %d 首在队列中", s_dq_total - s_dq_shown);
+        set_text(s_q_rest, h);
     }
+
+    /* the downloaded songs: read again when their number changed */
+    bool kept_changed = s_kept_n != (int)st.kept_songs;
+    if (kept_changed) {
+        s_nids = s_kept_n = s_api->dl_list(s_ids, MAX_IDS);
+        dl_sync_update();
+        snprintf(h, sizeof h, "已下载 · %d 首", s_kept_n);
+        set_text(s_k_hdr, h);
+        show_if(s_k_empty, s_kept_n == 0);
+        show_if(s_k_play, s_kept_n > 0);
+    }
+    int want = s_dl_want < s_nids ? s_dl_want : s_nids;
+    if (kept_changed || want != s_dln) reconcile(s_dlr, NULL, &s_dln, s_ids, want, lv_obj_get_index(s_k_play) + 1);
+    show_if(s_dl_more, s_dln < s_nids && s_dln < DL_ROWS_MAX);    /* new rows go before it: it stays last */
     dl_status_text(&st);
 }
-
 static void on_dl_pause_all(lv_event_t *e)
 {
     (void)e;
@@ -1578,14 +1605,16 @@ static void dl_leave(void)
 {
     dl_mbox_close();
     s_dl_list = s_dl_more = s_dl_pause_all = s_dl_cancel_all = s_dl_sync = NULL;
-    s_dq_shown = s_dq_total = 0;
+    s_q_hdr = s_q_rest = s_k_hdr = s_k_empty = s_k_play = NULL;
+    s_dqn = s_dln = s_dq_shown = s_dq_total = 0;
+    s_kept_n = -1;
 }
 
 static void build_downloads(void)
 {
     lv_label_set_text(s_title, "下载管理");
-    s_dl_status = NULL; s_dl_more = NULL; s_dl_list = NULL; s_dl_btns = NULL;
-    s_dl_pause_all = s_dl_cancel_all = s_dl_sync = NULL;
+    s_dl_status = NULL; s_dl_btns = NULL;
+    dl_leave();
     if (!s_api || !s_api->dl_list || !s_api->dl_queue) { label(s_body, "服务版本过旧，请重启 iPod", C_TEXT); return; }
     s_dl_status = label(s_body, "", C_DIM);
     s_dl_btns = btn_row();
@@ -1597,11 +1626,23 @@ static void build_downloads(void)
     lv_obj_set_height(s_dl_sync, 36);
     lv_obj_add_flag(s_dl_sync, LV_OBJ_FLAG_HIDDEN);
     s_dl_list = list();
-    s_dl_shown = 0;
-    dl_rebuild();
-    ncm_dl_status_t st;
-    s_api->dl_status(&st);
-    dl_status_text(&st);
+    /* fixed parts; the rows go between them */
+    s_q_hdr = dl_header("");
+    s_q_rest = dl_header("");
+    s_k_hdr = dl_header("");
+    s_k_empty = dl_header("还没有下载完成的歌曲。在歌单页点“下载全部”，或在正在播放页点下载按钮。");
+    s_k_play = lv_list_add_button(s_dl_list, LV_SYMBOL_PLAY, "播放全部已下载");
+    lv_obj_set_style_bg_color(s_k_play, lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_text_color(s_k_play, lv_color_hex(C_TEXT), 0);
+    lv_obj_add_event_cb(s_k_play, on_row_pressed, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_k_play, on_dl_play_all, LV_EVENT_CLICKED, NULL);
+    s_dl_more = lv_list_add_button(s_dl_list, LV_SYMBOL_DOWN, "加载更多");
+    lv_obj_set_style_bg_color(s_dl_more, lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_text_color(s_dl_more, lv_color_hex(C_DIM), 0);
+    lv_obj_add_event_cb(s_dl_more, on_row_pressed, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_dl_more, on_dl_more, LV_EVENT_CLICKED, NULL);
+    s_dl_want = DL_PAGE;
+    dl_refresh();
 }
 
 /* ---- frame / build --------------------------------------------------------------- */
@@ -1675,7 +1716,7 @@ static void on_frame(void)
     if (now - s_last_status_ms >= 400) {
         s_last_status_ms = now;
         update_player_ui();
-        if (s_screen == SC_DOWNLOADS) dl_tick();
+        if (s_screen == SC_DOWNLOADS) dl_refresh();
         if (s_screen == SC_HOME && s_home_bt >= 0) {     /* follow the PAN link */
             nn_bt_status_t bt;
             s_api->net->bt_get_status(&bt);
